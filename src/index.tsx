@@ -166,6 +166,14 @@ const Content: FC = () => {
           />
         </PanelSectionRow>
         <PanelSectionRow>
+          <ToggleField
+            label="Auto-Hide"
+            description="Hide non-Steam games while their media is out."
+            checked={!!state.settings.hide_absent_media_games}
+            onChange={(v: boolean) => triggerUpdateSetting("hide_absent_media_games", v)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
           {/* One control, not a switch plus a picker.
               Those were two ways to say the same thing — "off" and "which
               one" — and with a single theme installed the picker had exactly

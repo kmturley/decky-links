@@ -97,6 +97,17 @@ export function statusFor(row: TriggerRow, statuses: SourceStatus[]) {
   return statuses.find((s) => s.source_type === row.sourceType);
 }
 
+/** The id a row's media are reported under, for pairing and key registration.
+ *
+ * A storage row's media carry one id per drive type — "storage:flash" for the
+ * card slot, "storage:usb" for a stick — so a card and a stick can be present
+ * at once without overwriting each other. Must match slot_id_for in
+ * sources/storage_source.py. Every other row uses its source's own id. */
+export function slotIdFor(row: TriggerRow, status?: SourceStatus): string | undefined {
+  if (row.driveKind) return `storage:${row.driveKind}`;
+  return status?.source_id;
+}
+
 /** Is this row switched on? Storage rows read their drive category; every
  *  other row reads its source's own `enabled`. */
 export function isRowEnabled(row: TriggerRow, status?: SourceStatus): boolean {
@@ -196,6 +207,11 @@ export interface MediaState {
    *  do about it, which is the part worth showing, and it is far too long to
    *  sit on the one line `text` gets. */
   detail?: string;
+  /** The action opens the library's Non-Steam tab rather than writing to
+   *  the medium: a card whose games are already in the library. */
+  browse?: boolean;
+  /** The action adds the games found on the medium to the library. */
+  add?: boolean;
 }
 
 /** Reduce a trigger's hardware + medium into the one line the UI shows.
@@ -283,6 +299,25 @@ export function mediaStateFor(
       action: null,
       dim: false,
     };
+  }
+  if (!medium.uri && (medium.library_games || medium.new_games)) {
+    // A medium with games on it and no pairing: an EmuDeck SD card, a stick of
+    // ROMs. Games found on it but not in the library yet are offered first —
+    // Add — and once added, the button goes to where they live, the Non-Steam
+    // tab. Not Pair: writing one game's link onto a medium holding dozens
+    // would make every insert launch that one game.
+    const n = medium.library_games ?? 0;
+    const fresh = medium.new_games ?? 0;
+    const games = (k: number) => `${k} ${k === 1 ? "game" : "games"}`;
+    if (fresh) {
+      return {
+        text: n ? `${games(n)} · ${fresh} new` : `${fresh} new ${fresh === 1 ? "game" : "games"}`,
+        action: "Add",
+        dim: false,
+        add: true,
+      };
+    }
+    return { text: games(n), action: "Show", dim: false, browse: true };
   }
   if (!medium.uri) {
     return { text: `Empty ${row.noun}`, action: target ? "Pair" : null, dim: false };

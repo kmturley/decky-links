@@ -108,6 +108,16 @@ class MediaSource(ABC):
         (e.g. ``"nfc:/dev/ttyUSB0"``, ``"camera:/dev/video0"``).
         """
 
+    def owns(self, slot_id: str) -> bool:
+        """Whether media events carrying ``slot_id`` came from this source.
+
+        A source reports its media under one id — its own — unless it holds
+        several media at once, as the storage source does (a card in the slot
+        and a stick in a port). Such a source overrides this to claim the
+        per-medium ids it emits.
+        """
+        return slot_id == self.source_id
+
     @property
     def poll_interval(self) -> float:
         """Seconds between poll cycles.  Override for source-specific timing."""

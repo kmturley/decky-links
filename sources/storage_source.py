@@ -16,10 +16,13 @@ import json
 import os
 import stat
 import subprocess
+import pwd
+import re
 import tempfile
+import time
 import traceback
 from collections import deque
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sources.base import (
     MediaEvent,
@@ -30,6 +33,9 @@ from sources.base import (
 )
 
 PAYLOAD_FILENAME = "decky-links.json"
+
+from decky_links import manifest as manifest_format
+from decky_links import game_meta, rom_scan
 
 # The one mount failure that means "there is no filesystem here". Compared
 # against, not just displayed, so it is a constant rather than a literal: it is
@@ -94,18 +100,74 @@ class DriveKind:
     USB = "usb"
 
 
-# All off by default. NFC is the trigger this plugin recommends and the only
-# one switched on out of the box; every drive here reads media the user already
-# owns for something else, and mounting one uninvited is both a surprise and a
-# delay. A floppy drive is attached on purpose, but a fresh install still has
-# no business claiming it before being asked — and a drive that is plugged in
-# shows up in the panel as present-but-off, which is one toggle from working.
+# Memory card on, the rest off. Every Steam Deck has a card slot built in, and
+# it is where games on removable media most often live — an EmuDeck install on
+# an SD card. The others read media the user already owns for something else,
+# and mounting one uninvited is both a surprise and a delay. A floppy drive is
+# attached on purpose, but a fresh install still has no business claiming it
+# before being asked — and a drive that is plugged in shows up in the panel as
+# present-but-off, which is one toggle from working.
 DEFAULT_DRIVE_KINDS = {
     DriveKind.FLOPPY: False,
     DriveKind.OPTICAL: False,
     DriveKind.USB: False,
-    DriveKind.FLASH: False,
+    DriveKind.FLASH: True,
 }
+
+# Mount media the way desktop mode does: read-write, at /run/media/<user>/<label>,
+# owned by the user, programs allowed to run. A medium is the user's storage
+# first and a trigger second — a stick of games, a card of ROMs — and anything
+# on it that a shortcut names needs the same path it has in desktop mode. What
+# this plugin adds is only that it reads decky-links.json if there is one.
+#
+# The read-only mount under /tmp is the fallback when that is not possible.
+# A module switch so the test suite, which exercises the fallback, can turn it
+# off; see tests/conftest.py.
+USER_MOUNTS = True
+# Who desktop mode would mount for. Decky passes the session user to plugins.
+_MOUNT_USER = os.environ.get("DECKY_USER") or "deck"
+# Read for stale desktop-style mounts; a variable so tests can point it elsewhere.
+MOUNTS_FILE = "/proc/mounts"
+# What desktop mode leaves off, and so do we: setuid binaries and device nodes
+# from untrusted media are the two things that would hand it root.
+_USER_MOUNT_BASE = ("rw", "nosuid", "nodev", "relatime")
+_USER_MOUNT_FS_OPTIONS = {
+    # FAT has no owners or permissions of its own; the mount supplies them.
+    "vfat": "uid={uid},gid={gid},fmask=0022,dmask=0022,shortname=mixed,utf8=1,flush",
+    "exfat": "uid={uid},gid={gid},fmask=0022,dmask=0022,iocharset=utf8,errors=remount-ro",
+    "ext2": "errors=remount-ro",
+    "ext3": "errors=remount-ro",
+    "ext4": "errors=remount-ro",
+    # Optical media cannot be written, whatever is asked.
+    "iso9660": "ro,uid={uid},gid={gid}",
+    "udf": "ro,uid={uid},gid={gid}",
+}
+
+# Media events carry one id per drive type rather than the source's own id.
+# The registry holds one medium per id, and a Deck routinely has two storage
+# media at once — the card in its slot and a stick in a port — which used to
+# overwrite each other. One per drive type matches the panel, which has one row
+# per drive type. The frontend builds the same ids; see slotIdFor there.
+SLOT_PREFIX = "storage:"
+
+
+def slot_id_for(kind: Optional[str]) -> str:
+    return f"{SLOT_PREFIX}{kind or 'unknown'}"
+
+
+# Drive types SteamOS mounts itself, and that this plugin must therefore never
+# mount. The Deck's card slot is automounted at /run/media/<user>/<label>, and
+# everything on the card — an EmuDeck install's shortcuts, a Steam library
+# folder — names that path. A read-only mount of ours under /tmp, made because
+# the plugin happened to start first, could stop SteamOS mounting it at all and
+# break every one of those. So a card is waited for, not mounted.
+SYSTEM_MOUNTED_KINDS = frozenset({"flash"})
+# How long to wait for that mount before reporting the card as unreadable.
+SYSTEM_MOUNT_WAIT_SECONDS = 30.0
+
+# Where the kernel lists block devices. A module constant so tests can point
+# it at a fake sysfs tree.
+SYS_CLASS_BLOCK = "/sys/class/block"
 
 # Device node prefixes we consider mountable storage
 _DEVICE_PREFIXES = (
@@ -142,10 +204,37 @@ class StorageSource(MediaSource):
         # on the instance rather than returned so _mount_device keeps its
         # mountpoint-or-None contract.
         self._last_mount_error: Optional[str] = None
+        # Memory cards waiting for SteamOS to mount them: devnode → when first
+        # seen. See SYSTEM_MOUNTED_KINDS.
+        self._awaiting_system_mount: Dict[str, float] = {}
+        # devnode → the per-drive-type id its media events carry. See _slot.
+        self._media_slots: Dict[str, str] = {}
+        # devnode → (mount point, made by udisks). Desktop-style mounts: not
+        # ours to remount or to unmount on stop — a game may be running off
+        # the medium, and reloading the plugin must not pull it away.
+        self._user_mounts: Dict[str, Tuple[str, bool]] = {}
+        self._last_system_mount_check = 0.0
 
     @property
     def source_id(self) -> str:
         return "storage:udev"
+
+    def owns(self, slot_id: str) -> bool:
+        """This source's own id, and the per-drive-type ids its media carry."""
+        return slot_id == self.source_id or slot_id.startswith(SLOT_PREFIX)
+
+    def _slot(self, devnode: str) -> str:
+        """The id a medium in this device is reported under.
+
+        Remembered at the first event for the device, so its removal is
+        reported under the same id even once udev can no longer classify a
+        device that has gone.
+        """
+        slot = self._media_slots.get(devnode)
+        if slot is None:
+            slot = slot_id_for(self._drives.get(devnode) or self.classify_drive(devnode))
+            self._media_slots[devnode] = slot
+        return slot
 
     @property
     def poll_interval(self) -> float:
@@ -253,6 +342,10 @@ class StorageSource(MediaSource):
                 return await self._handle_device_added(devnode)
             finally:
                 self._loading.discard(devnode)
+
+        event = await self._check_system_mounts()
+        if event is not None:
+            return event
 
         if not self._monitor:
             return None
@@ -375,7 +468,7 @@ class StorageSource(MediaSource):
         return MediaEvent(
             kind=MediaEventKind.LOADING,
             source_type=SourceType.STORAGE,
-            source_id=self.source_id,
+            source_id=self._slot(devnode),
             media_id=devnode,
             uri="",
             payload={
@@ -445,6 +538,19 @@ class StorageSource(MediaSource):
             return DriveKind.FLASH
         return DriveKind.USB
 
+    def volume_kind(self, devnode: str) -> Optional[str]:
+        """The drive type behind a mounted volume, or None when it is not one.
+
+        For deciding which library volumes the plugin acts on (issue #10).
+        None for anything that is not a removable drive — a bind mount of the
+        internal disk under /mnt is not a medium — and None when udev is not
+        available, rather than classify_drive's fall-back of USB: a guess
+        here would be remembered for that volume.
+        """
+        if not self._context or not self._is_removable(devnode):
+            return None
+        return self.classify_drive(devnode)
+
     def _drive_kind_enabled(self, kind: str) -> bool:
         """Whether the user has switched this category of drive on."""
         kinds = self._settings.get("drive_kinds")
@@ -462,12 +568,25 @@ class StorageSource(MediaSource):
         """
         name = os.path.basename(devnode)
         try:
-            syspath = os.path.realpath(f"/sys/class/block/{name}")
+            syspath = os.path.realpath(os.path.join(SYS_CLASS_BLOCK, name))
             # A partition has no `removable` of its own — it inherits the disk's.
             if os.path.exists(os.path.join(syspath, "partition")):
                 syspath = os.path.dirname(syspath)
             with open(os.path.join(syspath, "removable"), "r") as f:
-                return f.read().strip() == "1"
+                if f.read().strip() == "1":
+                    return True
+        except OSError:
+            return False
+        # An SD card behind an MMC host reports removable=0: the *slot* is
+        # what is removable, and the kernel does not say so on the card. That
+        # is the Steam Deck's card slot, which therefore never registered as
+        # a drive — the Memory Card row read "Not connected" with a card in.
+        # The MMC device's own type tells the two apart: "SD" for a card,
+        # "MMC" for soldered eMMC, which is the 64 GB Deck's internal disk and
+        # must stay fixed.
+        try:
+            with open(os.path.join(syspath, "device", "type"), "r") as f:
+                return f.read().strip() == "SD"
         except OSError:
             return False
 
@@ -516,7 +635,7 @@ class StorageSource(MediaSource):
         return MediaEvent(
             kind=MediaEventKind.LOAD,
             source_type=SourceType.STORAGE,
-            source_id=self.source_id,
+            source_id=self._slot(devnode),
             media_id=devnode,
             uri=uri,
             payload={
@@ -527,7 +646,31 @@ class StorageSource(MediaSource):
 
     async def _handle_device_added(self, devnode: str) -> Optional[MediaEvent]:
         """Find or create a mount, read payload, return LOAD event or None."""
+        # Before anything else, including a mount SteamOS already made. This
+        # check used to sit only on the path where *we* mount, so an SD card
+        # automounted by the system was read regardless of its category
+        # switch — and an EmuDeck card, carrying no payload, was reported as
+        # blank media with a sound on every insert while "flash" was off.
+        kind = self._drives.get(devnode) or self.classify_drive(devnode)
+        if not self._drive_kind_enabled(kind):
+            if self._logger:
+                self._logger.info(
+                    f"StorageSource: ignoring {devnode} — {kind} drives are switched off"
+                )
+            return None
+
         mountpoint = self._find_mount_point(devnode)
+
+        if not mountpoint and kind in SYSTEM_MOUNTED_KINDS:
+            if devnode not in self._awaiting_system_mount:
+                self._awaiting_system_mount[devnode] = time.monotonic()
+                if self._logger:
+                    self._logger.info(
+                        f"StorageSource: {devnode} is a {kind} card — waiting for "
+                        f"SteamOS to mount it"
+                    )
+            return None
+        self._awaiting_system_mount.pop(devnode, None)
 
         if mountpoint:
             # One of ours from a previous run counts as ours again — otherwise
@@ -551,7 +694,10 @@ class StorageSource(MediaSource):
                     )
                 return None
             mountpoint = await self._mount_device(devnode)
-            if mountpoint:
+            # Only the private read-only mount is ours to remount and unmount.
+            # A desktop-style mount belongs to the user, like one desktop mode
+            # made — see _user_mounts.
+            if mountpoint and devnode not in self._user_mounts:
                 self._our_mounts[devnode] = mountpoint
 
         if not mountpoint:
@@ -587,6 +733,28 @@ class StorageSource(MediaSource):
 
         payload_path = os.path.join(mountpoint, PAYLOAD_FILENAME)
         payload = self._read_payload(payload_path)
+        # Games the medium declares, or — when it declares none — games found in
+        # the usual ROM folders. The second are only ever offered, never added
+        # unasked; the plugin decides that (issue #10). Off this thread: a card
+        # can hold thousands of files.
+        found = []
+        if not (payload and payload.get("games")):
+            found = await asyncio.to_thread(rom_scan.scan, mountpoint)
+        # Names, artwork and DOS start programs the medium already holds.
+        found = await asyncio.to_thread(game_meta.enrich, mountpoint, found)
+        if payload and payload.get("games"):
+            payload = {
+                **payload,
+                "games": await asyncio.to_thread(game_meta.enrich, mountpoint, payload["games"]),
+            }
+        if payload is None and found:
+            if self._logger:
+                self._logger.info(
+                    f"StorageSource: {devnode} mounted at {mountpoint} — no "
+                    f"{PAYLOAD_FILENAME}, {len(found)} games found"
+                )
+            self._active_media[devnode] = ""
+            return self._load_event(devnode, "", mountpoint=mountpoint, found_games=found)
         if payload is None:
             # A disk with no payload is still a pairable medium — the floppy
             # equivalent of a blank NFC tag. Report it as present-but-blank so
@@ -606,11 +774,46 @@ class StorageSource(MediaSource):
             self._logger.info(f"StorageSource: loaded {devnode} uri={uri}")
 
         return self._load_event(
-            devnode, uri, **{k: v for k, v in payload.items() if k != "uri"}
+            devnode, uri, mountpoint=mountpoint, found_games=found,
+            **{k: v for k, v in payload.items() if k != "uri"},
         )
+
+    async def _check_system_mounts(self) -> Optional[MediaEvent]:
+        """Pick up a memory card once SteamOS has mounted it.
+
+        At most once a second: it reads /proc/mounts, and poll() runs far more
+        often than a mount can appear. A card SteamOS never mounts — no
+        filesystem it recognises — is reported as unreadable after
+        SYSTEM_MOUNT_WAIT_SECONDS, rather than reading "Reading card…" forever.
+        """
+        if not self._awaiting_system_mount:
+            return None
+        now = time.monotonic()
+        if now - self._last_system_mount_check < 1.0:
+            return None
+        self._last_system_mount_check = now
+
+        for devnode, since in list(self._awaiting_system_mount.items()):
+            if self._find_mount_point(devnode):
+                self._loading.discard(devnode)
+                return await self._handle_device_added(devnode)
+            if now - since >= SYSTEM_MOUNT_WAIT_SECONDS:
+                del self._awaiting_system_mount[devnode]
+                self._loading.discard(devnode)
+                if self._logger:
+                    self._logger.warning(
+                        f"StorageSource: {devnode} was not mounted by SteamOS within "
+                        f"{SYSTEM_MOUNT_WAIT_SECONDS:.0f}s — reporting as unreadable"
+                    )
+                self._active_media[devnode] = ""
+                return self._load_event(
+                    devnode, "", unreadable=True, error="Card not mounted by SteamOS",
+                )
+        return None
 
     async def _handle_device_removed(self, devnode: str) -> Optional[MediaEvent]:
         """Emit UNLOAD event and clean up any mount we created."""
+        self._awaiting_system_mount.pop(devnode, None)
         uri = self._active_media.pop(devnode, None)
 
         # Release the mount before deciding whether there is an event to emit.
@@ -622,6 +825,8 @@ class StorageSource(MediaSource):
         mountpoint = self._our_mounts.pop(devnode, None)
         if mountpoint:
             await self._unmount_device(mountpoint)
+        await self._release_user_mount(devnode)
+        await self._sweep_stale_user_mounts()
 
         if uri is None:
             return None  # Never saw a LOAD for this device — nothing to report
@@ -632,7 +837,7 @@ class StorageSource(MediaSource):
         return MediaEvent(
             kind=MediaEventKind.UNLOAD,
             source_type=SourceType.STORAGE,
-            source_id=self.source_id,
+            source_id=self._media_slots.pop(devnode, None) or self._slot(devnode),
             media_id=devnode,
             uri=uri,
         )
@@ -696,12 +901,15 @@ class StorageSource(MediaSource):
 
         try:
             path = os.path.join(mountpoint, PAYLOAD_FILENAME)
+            # Pairing sets the launch link and keeps any games the medium
+            # lists: writing a v1 file over a v2 one would quietly turn a games
+            # card back into a one-game card.
+            existing = manifest_format.read(path)
+            document = manifest_format.compose(
+                uri, title, icon, existing["games"] if existing else None,
+            ) or {"version": 1, "uri": uri, "title": title, "icon": icon}
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(
-                    {"version": 1, "uri": uri, "title": title, "icon": icon},
-                    f,
-                    indent=2,
-                )
+                json.dump(document, f, indent=2)
                 f.flush()
                 # Floppies are slow and users eject the moment the UI says done.
                 os.fsync(f.fileno())
@@ -724,6 +932,44 @@ class StorageSource(MediaSource):
         if self._logger:
             self._logger.info(f"StorageSource: wrote uri={uri} to {devnode}")
         return True, None
+
+    async def write_games(self, media_id: str, games) -> Tuple[bool, Optional[str]]:
+        """List ``games`` in the medium's decky-links.json, keeping its link.
+
+        Written when the user adds the games found on a medium, so that the
+        medium describes itself from then on — inserted into another Deck, its
+        games are added without anything being scanned or asked (issue #10).
+        """
+        devnode = media_id
+        mountpoint = self._our_mounts.get(devnode) or self._find_mount_point(devnode)
+        if not mountpoint:
+            return False, f"{devnode} is not mounted"
+        ours = self._adopt_mount(devnode, mountpoint)
+        if not self._is_mounted_at(devnode, mountpoint):
+            return False, f"{devnode} is not mounted at {mountpoint}"
+        remounted = False
+        if ours:
+            if not await self._remount(mountpoint, "rw"):
+                return False, f"could not remount {mountpoint} read-write"
+            remounted = True
+        try:
+            path = os.path.join(mountpoint, PAYLOAD_FILENAME)
+            existing = manifest_format.read(path) or {"uri": "", "title": "", "icon": ""}
+            document = manifest_format.compose(
+                existing["uri"], existing["title"], existing["icon"], games,
+            )
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(document, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            return True, None
+        except OSError as e:
+            if e.errno == errno.EROFS:
+                return False, "the medium is read-only"
+            return False, str(e)
+        finally:
+            if remounted:
+                await self._remount(mountpoint, "ro")
 
     async def erase(self, media_id: str) -> Tuple[bool, Optional[str]]:
         """Delete ``decky-links.json`` from the disk.
@@ -761,7 +1007,15 @@ class StorageSource(MediaSource):
             remounted = True
 
         try:
-            os.remove(os.path.join(mountpoint, PAYLOAD_FILENAME))
+            path = os.path.join(mountpoint, PAYLOAD_FILENAME)
+            existing = manifest_format.read(path)
+            if existing and existing["games"]:
+                # The games list is the medium's own description of itself,
+                # not part of the key or the link; only those go.
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(manifest_format.compose(games=existing["games"]), f, indent=2)
+            else:
+                os.remove(path)
         except FileNotFoundError:
             pass
         except OSError as e:
@@ -1075,6 +1329,11 @@ class StorageSource(MediaSource):
                 )
             return None
 
+        if USER_MOUNTS:
+            user_mount = await self._mount_for_user(devnode, fstype)
+            if user_mount:
+                return user_mount
+
         tmpdir = tempfile.mkdtemp(prefix=os.path.basename(_MOUNT_PREFIX),
                                   dir=os.path.dirname(_MOUNT_PREFIX))
         try:
@@ -1104,6 +1363,166 @@ class StorageSource(MediaSource):
             pass
         return None
 
+    async def _run(self, argv, timeout: float = MOUNT_TIMEOUT_SECONDS):
+        return await asyncio.to_thread(
+            subprocess.run, argv, capture_output=True, timeout=timeout,
+        )
+
+    async def _mount_for_user(self, devnode: str, fstype: str) -> Optional[str]:
+        """Mount as desktop mode would. Returns the mount point, or None.
+
+        udisks first, as the session user — the same call desktop mode makes,
+        so the path and the options are exactly desktop mode's. It can refuse:
+        the plugin is not inside the user's login session, and udisks may want
+        that before it mounts for them. Then the same thing by hand, as root,
+        at the same path with the same kind of options.
+        """
+        try:
+            account = pwd.getpwnam(_MOUNT_USER)
+        except KeyError:
+            return None
+
+        # Before choosing a path: a dead mount still holding "SILVER" would push
+        # this one to "SILVER1", and every shortcut to its games with it.
+        await self._sweep_stale_user_mounts()
+
+        try:
+            result = await self._run([
+                "runuser", "-u", _MOUNT_USER, "--",
+                "udisksctl", "mount", "-b", devnode, "--no-user-interaction",
+            ])
+            out = (result.stdout or b"").decode(errors="replace")
+            err = (result.stderr or b"").decode(errors="replace")
+            match = re.search(r"Mounted \S+ at (.+?)\.?\s*$", out.strip())
+            if result.returncode == 0 and match:
+                path = match.group(1)
+                self._user_mounts[devnode] = (path, True)
+                if self._logger:
+                    self._logger.info(f"StorageSource: mounted {devnode} at {path} via udisks")
+                return path
+            already = self._find_mount_point(devnode)
+            if already:
+                return already
+            if self._logger:
+                self._logger.info(
+                    f"StorageSource: udisks did not mount {devnode} "
+                    f"({(err or out).strip() or result.returncode}) — mounting it directly"
+                )
+        except Exception as e:
+            if self._logger:
+                self._logger.info(f"StorageSource: udisks unavailable ({e}) — mounting directly")
+
+        label = await self._volume_label(devnode)
+        base = os.path.join("/run/media", _MOUNT_USER)
+        path = os.path.join(base, label)
+        # A second medium with the same label gets a number, as udisks does.
+        n = 1
+        while os.path.exists(path) and (os.path.ismount(path) or os.listdir(path)):
+            path = os.path.join(base, f"{label}{n}")
+            n += 1
+        options = ",".join(_USER_MOUNT_BASE) + "," + _USER_MOUNT_FS_OPTIONS.get(fstype, "").format(
+            uid=account.pw_uid, gid=account.pw_gid,
+        )
+        try:
+            os.makedirs(path, exist_ok=True)
+            result = await self._run(["mount", "-t", fstype, "-o", options.rstrip(","), devnode, path])
+            if result.returncode == 0:
+                self._user_mounts[devnode] = (path, False)
+                if self._logger:
+                    self._logger.info(f"StorageSource: mounted {devnode} ({fstype}) at {path}")
+                return path
+            if self._logger:
+                self._logger.warning(
+                    f"StorageSource: mount at {path} failed for {devnode}: "
+                    f"{(result.stderr or b'').decode(errors='replace').strip()}"
+                )
+        except Exception as e:
+            if self._logger:
+                self._logger.warning(f"StorageSource: mount at {path} failed for {devnode}: {e}")
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+        return None
+
+    async def _volume_label(self, devnode: str) -> str:
+        """The name desktop mode would mount this under: its label, else its UUID."""
+        for tag in ("LABEL", "UUID"):
+            try:
+                result = await self._run(["blkid", "-o", "value", "-s", tag, devnode], timeout=10)
+                value = (result.stdout or b"").decode(errors="replace").strip()
+            except Exception:
+                value = ""
+            value = value.replace("/", "_").strip(". ")
+            if value:
+                return value
+        return os.path.basename(devnode)
+
+    async def _release_user_mount(self, devnode: str) -> None:
+        """Clean up after a desktop-style mount whose medium has gone.
+
+        udisks tidies its own. One we made by hand is lazily unmounted — the
+        device is already gone — and its directory removed.
+        """
+        entry = self._user_mounts.pop(devnode, None)
+        if not entry:
+            return
+        path, by_udisks = entry
+        if by_udisks:
+            return
+        try:
+            await self._run(["umount", "-l", path])
+        except Exception:
+            pass
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+    def _stale_user_mounts(self) -> List[str]:
+        """Mount points under /run/media/<user> whose device has gone.
+
+        A medium pulled out while mounted leaves its mount behind, holding the
+        name. Desktop-style mounts the plugin made in an earlier run — before a
+        restart or an update — are not in ``_user_mounts``, so nothing else
+        would ever release them, and each reinsert would come up one name
+        further along: SILVER, SILVER1, SILVER2.
+        """
+        base = os.path.join("/run/media", _MOUNT_USER) + "/"
+        stale = []
+        try:
+            with open(MOUNTS_FILE, "r") as f:
+                lines = f.readlines()
+        except OSError:
+            return stale
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            device = parts[0].replace("\\040", " ")
+            target = parts[1].replace("\\040", " ")
+            if target.startswith(base) and device.startswith("/dev/") and not os.path.exists(device):
+                stale.append(target)
+        return stale
+
+    async def _sweep_stale_user_mounts(self) -> None:
+        """Lazily unmount every desktop-style mount whose device has gone.
+
+        Safe whoever made the mount: with its device gone there is nothing left
+        to read or write through it.
+        """
+        for path in self._stale_user_mounts():
+            if self._logger:
+                self._logger.info(f"StorageSource: releasing stale mount {path}")
+            try:
+                await self._run(["umount", "-l", path])
+            except Exception:
+                pass
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+
     async def _unmount_device(self, mountpoint: str) -> None:
         """Unmount mountpoint and remove the temp directory."""
         try:
@@ -1121,26 +1540,24 @@ class StorageSource(MediaSource):
     # ── Payload ────────────────────────────────────────────────────────
 
     def _read_payload(self, path: str) -> Optional[Dict[str, Any]]:
-        """Read and validate decky-links.json. Returns normalised dict or None."""
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            return None
+        """Read and validate decky-links.json. Returns normalised dict or None.
 
-        if not isinstance(data, dict):
+        Version 1 (a launch link) and version 2 (a link and/or the games on the
+        medium) — see decky_links/manifest.py. ``games`` appears only when
+        there are some, so a v1 payload reads exactly as it always has.
+        """
+        parsed = manifest_format.read(path)
+        if parsed is None:
             return None
-        if data.get("version") != 1:
-            return None
-        if not isinstance(data.get("uri"), str) or not data["uri"]:
-            return None
-
-        return {
-            "version": data["version"],
-            "uri": data["uri"],
-            "title": data.get("title", ""),
-            "icon": data.get("icon", ""),
+        out = {
+            "version": parsed["version"],
+            "uri": parsed["uri"],
+            "title": parsed["title"],
+            "icon": parsed["icon"],
         }
+        if parsed["games"]:
+            out["games"] = parsed["games"]
+        return out
 
     # ── Startup scan ───────────────────────────────────────────────────
 
@@ -1172,6 +1589,24 @@ class StorageSource(MediaSource):
             # could not clear — usually because it was busy. Taking it back means
             # pairing can remount it, and stop() will unmount it.
             self._adopt_mount(devnode, mountpoint)
+
+            # A removable card the system already mounted is handled exactly as
+            # an insert would be: the drive is recorded, its category switch is
+            # honoured, and it is reported even with no payload. This branch
+            # used to skip any mounted card without a payload, so an SD card in
+            # the slot at boot — an EmuDeck card, which carries none — was
+            # invisible until it was removed and reinserted: no drive in the
+            # panel, no library card, no game count.
+            if self._is_removable(devnode):
+                self._note_drive(devnode)
+                event = await self._handle_device_added(devnode)
+                if event is not None:
+                    if self._logger:
+                        self._logger.info(
+                            f"StorageSource: media already mounted in {devnode}"
+                        )
+                    self._pending.append(event)
+                continue
 
             payload = self._read_payload(os.path.join(mountpoint, PAYLOAD_FILENAME))
             if payload is None:

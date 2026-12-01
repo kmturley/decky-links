@@ -40,6 +40,10 @@ class MediaRegistry:
     def all(self) -> List[Dict[str, Any]]:
         return list(self._media.values())
 
+    def slots(self) -> List[str]:
+        """The ids media are currently held under."""
+        return list(self._media)
+
     def any_present(self) -> bool:
         return bool(self._media)
 
