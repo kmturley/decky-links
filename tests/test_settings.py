@@ -28,27 +28,27 @@ class TestDefaults:
             "nfc", "storage", "camera", "mqtt", "serial", "file_watch",
         }
 
-    def test_auto_launch_on_auto_close_off(self, tmp_path):
-        """Tapping a card should start a game; removing it should not close
-        one unless the user asked for that."""
+    def test_auto_launch_auto_close_and_auto_hide_on(self, tmp_path):
+        """The seamless experience out of the box: present a medium and the
+        game starts, take it away and it closes, and games whose card is out
+        are hidden."""
         mgr = _mgr(tmp_path)
         assert mgr.settings["auto_launch"] is True
-        assert mgr.settings["auto_close"] is False
+        assert mgr.settings["auto_close"] is True
+        assert mgr.settings["hide_absent_media_games"] is True
 
-    def test_no_drive_is_a_trigger_by_default(self, tmp_path):
-        """NFC is the recommended trigger and the only one on out of the box.
-        Every drive category reads media the user already owns for something
-        else, so mounting one uninvited is both a surprise and a delay."""
+    def test_only_the_memory_card_drive_is_on_by_default(self, tmp_path):
+        """Every Steam Deck has a card slot built in. The other categories read
+        media the user already owns for something else, so mounting one
+        uninvited is both a surprise and a delay."""
         kinds = _mgr(tmp_path).settings["sources"]["storage"]["drive_kinds"]
-        assert not any(kinds.values())
+        assert kinds == {"floppy": False, "optical": False, "usb": False, "flash": True}
 
-    def test_nfc_is_the_only_source_on_by_default(self, tmp_path):
-        """The one trigger switched on out of the box. Storage stays enabled as
-        a source so a plugged-in drive is still reported as present, but with
-        every category off it mounts nothing."""
+    def test_nfc_and_memory_card_are_the_triggers_on_by_default(self, tmp_path):
         sources = _mgr(tmp_path).settings["sources"]
         assert sources["nfc"]["enabled"] is True
-        assert not any(sources["storage"]["drive_kinds"].values())
+        assert sources["storage"]["enabled"] is True
+        assert [k for k, v in sources["storage"]["drive_kinds"].items() if v] == ["flash"]
 
     def test_network_and_camera_sources_are_opt_in(self, tmp_path):
         sources = _mgr(tmp_path).settings["sources"]

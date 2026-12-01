@@ -89,7 +89,55 @@ TOP_LEVEL_RULES: Dict[str, Rule] = {
     # and falls back to the default for anything it does not recognise, so the
     # only job here is to keep a settings file from smuggling in a URL.
     "theme": Rule((str,), lambda v: bool(_THEME_ID.fullmatch(v)), "a short name"),
+    # Hide library shortcuts whose removable media is not attached (issue #10).
+    # On by default, scoped by the drive-type switches.
+    "hide_absent_media_games": Rule((bool,), describe="true or false"),
 }
+
+
+# ── Plugin-owned library state ─────────────────────────────────────────────
+#
+# Not settings: nothing the user sets, and so not writable through
+# ``set_setting``. Validated all the same, because it is read back from disk.
+
+# Steam app ids are unsigned 32-bit. Non-Steam shortcuts sit above 2**31.
+_MAX_APPID = 0xFFFFFFFF
+# Generous: a library with every shortcut on one card hidden is still far
+# below this, and it bounds what a corrupt file can make us hold.
+MAX_HIDDEN_APPS = 20_000
+
+
+# Drive types a volume can be remembered as. Mirrors DriveKind in
+# sources/storage_source.py; restated rather than imported so this module
+# keeps no dependency on the source layer.
+VOLUME_KINDS = frozenset({"floppy", "optical", "flash", "usb"})
+MAX_KNOWN_VOLUMES = 256
+
+
+def is_volume_kinds(value: Any) -> bool:
+    """A map of removable mount point to the drive type it was seen as."""
+    return (
+        isinstance(value, dict)
+        and len(value) <= MAX_KNOWN_VOLUMES
+        and all(
+            isinstance(k, str)
+            and 0 < len(k) <= 4096
+            and k.startswith(("/run/media/", "/media/", "/mnt/"))
+            and v in VOLUME_KINDS
+            for k, v in value.items()
+        )
+    )
+
+
+def is_appid_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= MAX_HIDDEN_APPS
+        and all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 < v <= _MAX_APPID
+            for v in value
+        )
+    )
 
 # ── Per-source settings ────────────────────────────────────────────────────
 #

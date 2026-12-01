@@ -14,6 +14,10 @@ export interface Settings {
     custom_visuals?: boolean;
     /** Which theme paints it. Unknown ids fall back rather than fail. */
     theme?: string;
+    /** Hide library shortcuts whose removable media is not attached, and
+     *  show them again when it is (issue #10). On by default, scoped by the
+     *  drive-type switches. */
+    hide_absent_media_games?: boolean;
     sources: {
         nfc: {
             device_path: string;
@@ -72,6 +76,13 @@ export interface ActiveMedium {
      *  "unreadable" but has data on it, so the Format button must key off this
      *  flag rather than off `problem === "unreadable"`. */
     formattable?: boolean;
+    /** A storage card holding this many library games and no payload — an
+     *  SD card with an EmuDeck install. Not blank media: shown by its game
+     *  count, with no error sound. */
+    library_games?: number | null;
+    /** Games found on this medium (no manifest) that are not in the library
+     *  yet. Offered with an Add button; never added unasked. */
+    new_games?: number | null;
 }
 
 /** Restricted mode, as much of it as the panel is allowed to know.
@@ -225,6 +236,7 @@ export type SettingKey =
   | "auto_launch"
   | "custom_visuals"
   | "theme"
+  | "hide_absent_media_games"
   | "auto_close"
   | "device_path"
   | "baudrate"
@@ -341,6 +353,31 @@ export const saveGameCard = callable<
   [uri: string, title?: string, appid?: string],
   { ok: boolean; dir?: string; paths?: Record<string, string>; error?: string }
 >("save_game_card");
+// ── Removable media in the library (issue #10) ─────────────────────────────
+
+/** A shortcut's three path-bearing strings, as Steam reports them. */
+export interface ShortcutPaths {
+  appid: number;
+  exe: string;
+  dir: string;
+  opts: string;
+}
+
+/** Keyed by app id. Only shortcuts that need removable media appear. */
+export type MediaAvailability = Record<
+  string,
+  { volumes: string[]; available: boolean; in_scope: boolean }
+>;
+
+export const getMediaAvailability =
+  callable<[shortcuts: ShortcutPaths[]], MediaAvailability>("get_media_availability");
+export const getHiddenByPlugin = callable<[], number[]>("get_hidden_by_plugin");
+/** Add the games found on a medium, and list them in its manifest so it adds
+ *  itself on any other Deck. Returns how many were added. */
+export const addMediaGames = callable<[source_id: string], number>("add_media_games");
+export const getGameArt = callable<[path: string], { data: string; mime: string } | null>("get_game_art");
+export const setHiddenByPlugin = callable<[appids: number[]], boolean>("set_hidden_by_plugin");
+
 export const setSourceSetting = callable<[source_type: string, key: string, value: any], boolean>("set_source_setting");
 
 // ── Restricted mode ────────────────────────────────────────────────────────────────

@@ -10,7 +10,7 @@
     "logs:loader": "./scripts/deck.sh loader",
     "deck:status": "./scripts/deck.sh status",
     "deck:restart": "./scripts/deck.sh restart",
-    "deploy": "rsync -rtv --no-perms --no-owner --no-group --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r --rsh='ssh' ./ deck@steamdeck.local:~/homebrew/plugins/decky-links --exclude .git --exclude node_modules --exclude .venv --exclude .pytest_cache --exclude __pycache__ --exclude .vscode --exclude dist --exclude out --exclude tests --exclude '*.pyc'",
+    "deploy": "npm run build && ./scripts/deck.sh deploy",
     "stop": "./scripts/deck.sh stop",
     "start": "./scripts/deck.sh start",
     "watch": "rollup -c -w",

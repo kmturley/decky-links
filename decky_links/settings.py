@@ -14,7 +14,7 @@ settings test to go through a fully constructed Plugin.
 import json
 import os
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from decky_links import settings_schema
 from decky_links.settings_schema import (
@@ -44,11 +44,29 @@ class SettingsManager:
         self._log = logger or _NullLogger()
         self.settings = {
             "auto_launch": True,
-            "auto_close": False,
+            # On by default with auto_launch: present a medium and the game
+            # starts, take it away and the game closes — the most seamless
+            # behaviour out of the box.
+            "auto_close": True,
             # Custom home and loading screens (issue #8). Opt-in: it hides
             # Steam's own interface while it is on. See TOP_LEVEL_RULES.
             "custom_visuals": False,
             "theme": "dos",
+            # Hide shortcuts whose removable media is absent (issue #10). On
+            # by default, but it acts only on drive types switched on below, so
+            # out of the box that is the Deck's own card slot.
+            "hide_absent_media_games": True,
+            # What the plugin hid, so it can unhide exactly that and never a
+            # game the user hid themselves. Plugin state, not a setting: no
+            # RPC writes it except set_hidden_by_plugin, and it is kept across
+            # restarts so a crash with a card out cannot strand games hidden.
+            "media_visibility": {
+                "hidden_by_plugin": [],
+                # Drive type each removable volume was last seen as, by mount
+                # point. Remembered because scope is decided by drive type and
+                # a card that has been removed no longer has a device to ask.
+                "volume_kinds": {},
+            },
             # Restricted mode. Its own block rather than four more top-level keys,
             # because top-level keys are what the generic set_setting RPC is
             # allowed to write, and the lock must not be one of those.
@@ -71,18 +89,19 @@ class SettingsManager:
                 },
                 "storage": {
                     "enabled": True,
-                    # Per-category switches, all off: NFC is the recommended
-                    # trigger and the only one on out of the box, and every
-                    # drive here reads media the user already owns for something
-                    # else. The source itself stays enabled so a drive that is
-                    # plugged in is still reported as present — the panel shows
-                    # it switched off rather than not connected. Must stay in
-                    # step with DEFAULT_DRIVE_KINDS in storage_source.py.
+                    # Per-category switches. Memory card is on: every Steam Deck
+                    # has the slot built in, and it is where games on removable
+                    # media most often live. The rest are off — each reads media
+                    # the user already owns for something else. The source
+                    # itself stays enabled so a drive that is plugged in is
+                    # still reported as present — the panel shows it switched
+                    # off rather than not connected. Must stay in step with
+                    # DEFAULT_DRIVE_KINDS in storage_source.py.
                     "drive_kinds": {
                         "floppy": False,
                         "optical": False,
                         "usb": False,
-                        "flash": False,
+                        "flash": True,
                     },
                 },
                 "camera": {
@@ -236,6 +255,32 @@ class SettingsManager:
         self.settings.setdefault("restricted", {})[key] = value
         return self.save()
 
+    def get_hidden_by_plugin(self) -> List[int]:
+        """App ids the plugin has hidden and not yet unhidden."""
+        block = self.settings.setdefault("media_visibility", {})
+        return list(block.get("hidden_by_plugin", []))
+
+    def set_hidden_by_plugin(self, appids: List[int]) -> bool:
+        """Replace the list and persist. Returns whether it was written."""
+        if not settings_schema.is_appid_list(appids):
+            self._log.warning("Refusing invalid hidden_by_plugin list")
+            return False
+        self.settings.setdefault("media_visibility", {})["hidden_by_plugin"] = sorted(set(appids))
+        return self.save()
+
+    def get_volume_kinds(self) -> Dict[str, str]:
+        """Removable mount point → drive type it was last seen as."""
+        block = self.settings.setdefault("media_visibility", {})
+        return dict(block.get("volume_kinds", {}))
+
+    def set_volume_kinds(self, kinds: Dict[str, str]) -> bool:
+        """Replace the map and persist. Returns whether it was written."""
+        if not settings_schema.is_volume_kinds(kinds):
+            self._log.warning("Refusing invalid volume_kinds map")
+            return False
+        self.settings.setdefault("media_visibility", {})["volume_kinds"] = dict(kinds)
+        return self.save()
+
     def get_source_settings(self, source_type: str) -> Dict[str, Any]:
         sources = self.settings.setdefault("sources", {})
         source_settings = sources.setdefault(source_type, {})
@@ -252,6 +297,19 @@ class SettingsManager:
                     self.settings["restricted"][key] = value
                 else:
                     self._log.warning(f"Ignoring invalid restricted setting from file: {reason}")
+
+        loaded_visibility = loaded.get("media_visibility")
+        if isinstance(loaded_visibility, dict):
+            hidden = loaded_visibility.get("hidden_by_plugin")
+            if settings_schema.is_appid_list(hidden):
+                self.settings["media_visibility"]["hidden_by_plugin"] = hidden
+            elif hidden is not None:
+                self._log.warning("Ignoring invalid media_visibility.hidden_by_plugin from file")
+            kinds = loaded_visibility.get("volume_kinds")
+            if settings_schema.is_volume_kinds(kinds):
+                self.settings["media_visibility"]["volume_kinds"] = kinds
+            elif kinds is not None:
+                self._log.warning("Ignoring invalid media_visibility.volume_kinds from file")
 
         for key in TOP_LEVEL_SETTING_KEYS:
             if key in loaded:

@@ -8,11 +8,13 @@ import {
   Spinner,
   ToggleField,
 } from "@decky/ui";
-import { FaEraser, FaGamepad, FaKey, FaLink } from "react-icons/fa";
+import { FaEraser, FaGamepad, FaKey, FaLink, FaPlus } from "react-icons/fa";
+import { openNonSteamTab } from "./lib/library";
 import {
   sharedState,
   notifySubscribers,
   cancelPairing,
+  addMediaGames,
   toaster,
   type ActiveMedium,
   type SourceError,
@@ -30,6 +32,7 @@ import {
   pairRow,
   registerKeyOn,
   statusFor,
+  slotIdFor,
   toggleRow,
   type TriggerRow,
 } from "./lib/triggerRows";
@@ -131,6 +134,14 @@ const MediaRow: FC<{
       void deregisterKey();
       return;
     }
+    if (state.browse) {
+      openNonSteamTab();
+      return;
+    }
+    if (state.add && medium) {
+      void addMediaGames(medium.source_id);
+      return;
+    }
     if (state.destructive) {
       void formatRow(medium!);
       return;
@@ -174,7 +185,10 @@ const MediaRow: FC<{
         >
           {registeringKey || state.action === "Deregister"
             ? <FaKey size={12} />
-            : state.destructive ? <FaEraser size={12} /> : <FaLink size={12} />}
+            : state.destructive
+              ? <FaEraser size={12} />
+              : state.browse ? <FaGamepad size={12} />
+              : state.add ? <FaPlus size={12} /> : <FaLink size={12} />}
           {confirming ? "Confirm" : state.action}
         </DialogButton>
       </Field>
@@ -311,7 +325,7 @@ export const TriggersPanel: FC<{
               writable={!!status?.can_pair}
               target={target}
               registeringKey={registeringKey}
-              sourceId={status?.source_id}
+              sourceId={slotIdFor(row, status)}
               error={status?.error}
             />,
           );

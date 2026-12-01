@@ -21,6 +21,7 @@ import { Navigation, Router, sleep, SideMenu } from "@decky/ui";
 import { comparableAppIdFromUri as parseSteamAppIdFromUri } from "./lib/steamIds";
 import { playSound, preloadSounds } from "./lib/sounds";
 import { scenes } from "./lib/presentation";
+import { startMediaVisibility } from "./lib/mediaVisibility";
 
 let stopBackgroundManagerFn: (() => void) | null = null;
 /** How long a launch may take before the plugin stops believing in it. */
@@ -188,6 +189,9 @@ export function startBackgroundManager(): () => void {
   }
 
   let active = true;
+  // Hide-when-absent (issue #10). Self-contained: it reads the setting and
+  // listens for volume changes itself, and needs only to hear about games.
+  const mediaVisibility = startMediaVisibility();
 
   const init = async () => {
     const s = await getSettings();
@@ -221,7 +225,7 @@ export function startBackgroundManager(): () => void {
       sharedState.activeMedia = Object.fromEntries(
         (media ?? []).map((m) => [m.source_id, {
           ...m,
-          problem: m.uri ? null : ("blank" as const),
+          problem: m.uri || m.library_games ? null : ("blank" as const),
         }]),
       );
     }
@@ -416,6 +420,7 @@ export function startBackgroundManager(): () => void {
     source_type?: SourceType,
     blank?: boolean, unreadable?: boolean, blocked?: boolean, error?: string,
     formattable?: boolean, key?: boolean, authorized?: boolean,
+    library?: boolean, games?: number, new_games?: number,
   }]>("uri_detected", (data) => {
     if (!data || typeof data.uid !== "string") return;
 
@@ -466,6 +471,27 @@ export function startBackgroundManager(): () => void {
       return;
     }
 
+    // A card holding library games and no payload (issue #10). Not blank,
+    // not an error: it is shown by its game count, and there is nothing to
+    // launch from it.
+    if (data.library) {
+      if (key && sharedState.activeMedia[key]) {
+        sharedState.activeMedia = {
+          ...sharedState.activeMedia,
+          [key]: {
+            ...sharedState.activeMedia[key],
+            media_id: normalizedUid,
+            uri: null,
+            problem: null,
+            library_games: data.games ?? null,
+            new_games: data.new_games ?? null,
+          },
+        };
+      }
+      notifySubscribers();
+      return;
+    }
+
     const problem = uri
       ? null
       : data.unreadable
@@ -486,6 +512,8 @@ export function startBackgroundManager(): () => void {
           // Only meaningful while the medium is unreadable; cleared otherwise
           // so a disk that later mounts cannot keep offering to erase itself.
           formattable: problem?.kind === "unreadable" && !!data.formattable,
+          // A library card that was just paired is a pairing now.
+          library_games: null,
         },
       };
     }
@@ -720,6 +748,7 @@ export function startBackgroundManager(): () => void {
           // A game *disappearing*, though, ends anything in flight.
           if (!currentId) launching = false;
           restate();
+          mediaVisibility.onGameChanged();
           await setRunningGame(currentId ? parseInt(currentId) : null);
         }
 
@@ -810,7 +839,7 @@ export function startBackgroundManager(): () => void {
                 // notion of "loading" or "unreadable", so a blind overwrite
                 // would flick a mounting floppy back to "blank".
                 problem: sharedState.activeMedia[m.source_id]?.problem
-                  ?? (m.uri ? null : ("blank" as const)),
+                  ?? (m.uri || m.library_games ? null : ("blank" as const)),
                 error: sharedState.activeMedia[m.source_id]?.error,
               }]),
             );
@@ -837,6 +866,7 @@ export function startBackgroundManager(): () => void {
 
   stopBackgroundManagerFn = () => {
     active = false;
+    mediaVisibility.stop();
     clearInterval(sceneTicker);
     clearTimeout(abandonTimer);
     gameActionEnd?.unregister?.();

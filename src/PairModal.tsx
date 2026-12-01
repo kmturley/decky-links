@@ -15,6 +15,7 @@ import {
   mediaStateFor,
   mediumFor,
   pairRow,
+  slotIdFor,
   statusFor,
   type TriggerRow,
 } from "./lib/triggerRows";
@@ -282,7 +283,7 @@ export const PairModal: FC<{
                   onPair={() => {
                     setArmed(row.key);
                     const status = statusFor(row, state.sourceStatuses);
-                    void pairRow(row, target, status?.source_id).then((ok) => {
+                    void pairRow(row, target, slotIdFor(row, status)).then((ok) => {
                       if (!ok) setArmed(null);
                     });
                   }}

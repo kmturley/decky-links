@@ -274,7 +274,7 @@ class TestReadPayload:
     def test_wrong_version_returns_none(self, tmp_path):
         src = _make_source()
         p = tmp_path / "decky-links.json"
-        p.write_text(json.dumps({"version": 2, "uri": "steam://run/1"}))
+        p.write_text(json.dumps({"version": 3, "uri": "steam://run/1"}))
         assert src._read_payload(str(p)) is None
 
     def test_missing_uri_key_returns_none(self, tmp_path):
@@ -328,6 +328,22 @@ class TestHandleDeviceAdded:
         assert event.uri == "steam://run/12345"
         assert event.media_id == "/dev/sdb1"
         assert src._active_media["/dev/sdb1"] == "steam://run/12345"
+
+    @pytest.mark.asyncio
+    async def test_system_mount_of_disabled_kind_is_ignored(self, tmp_path):
+        """An SD card SteamOS mounted itself still obeys its category switch.
+
+        The check used to apply only when the plugin did the mounting, so an
+        EmuDeck card was reported as blank media, with a sound, on every insert
+        while "flash" was switched off.
+        """
+        from sources.storage_source import DriveKind
+        src = _make_source({"drive_kinds": {DriveKind.FLASH: False}})
+        with patch.object(src, "classify_drive", return_value=DriveKind.FLASH), \
+             patch.object(src, "_find_mount_point", return_value=str(tmp_path)):
+            event = await src._handle_device_added("/dev/mmcblk0p1")
+        assert event is None
+        assert "/dev/mmcblk0p1" not in src._active_media
 
     @pytest.mark.asyncio
     async def test_existing_mount_without_payload_reports_blank_media(self, tmp_path):
@@ -629,13 +645,52 @@ class TestScanExistingDevices:
         assert len(src._pending) == 0
 
     @pytest.mark.asyncio
-    async def test_ignores_device_without_payload(self):
+    async def test_ignores_fixed_disk_without_payload(self):
+        """A mounted fixed disk (the Deck's own) is never reported as blank media."""
         src = _make_source()
         mounts_text = "/dev/sdb1 /mnt/usb vfat ro 0 0\n"
-        with patch("builtins.open", mock_open(read_data=mounts_text)):
-            with patch.object(src, "_read_payload", return_value=None):
-                await src._scan_existing_devices()
+        with patch("builtins.open", mock_open(read_data=mounts_text)), \
+             patch.object(src, "_is_removable", return_value=False), \
+             patch.object(src, "_read_payload", return_value=None):
+            await src._scan_existing_devices()
         assert len(src._pending) == 0
+
+    @pytest.mark.asyncio
+    async def test_mounted_card_without_payload_is_reported_at_startup(self):
+        """An SD card SteamOS mounted before the plugin started, carrying no
+        payload — an EmuDeck card. It used to be skipped entirely, so it was
+        invisible until removed and reinserted."""
+        from sources.base import MediaEventKind
+        from sources.storage_source import DriveKind
+        src = _make_source()
+        mounts_text = "/dev/mmcblk0p1 /run/media/deck/SC256 ext4 rw 0 0\n"
+        with patch("builtins.open", mock_open(read_data=mounts_text)), \
+             patch.object(src, "_is_removable", return_value=True), \
+             patch.object(src, "classify_drive", return_value=DriveKind.FLASH), \
+             patch.object(src, "_find_mount_point", return_value="/run/media/deck/SC256"), \
+             patch.object(src, "_read_payload", return_value=None):
+            await src._scan_existing_devices()
+        assert len(src._pending) == 1
+        evt = src._pending[0]
+        assert evt.kind == MediaEventKind.LOAD
+        assert evt.uri == ""
+        assert evt.payload["blank"] is True
+        assert evt.payload["mountpoint"] == "/run/media/deck/SC256"
+        assert src.drive_kinds_present()[DriveKind.FLASH] is True
+
+    @pytest.mark.asyncio
+    async def test_mounted_card_of_disabled_kind_is_present_but_not_loaded(self):
+        from sources.storage_source import DriveKind
+        src = _make_source({"drive_kinds": {DriveKind.FLASH: False}})
+        mounts_text = "/dev/mmcblk0p1 /run/media/deck/SC256 ext4 rw 0 0\n"
+        with patch("builtins.open", mock_open(read_data=mounts_text)), \
+             patch.object(src, "_is_removable", return_value=True), \
+             patch.object(src, "classify_drive", return_value=DriveKind.FLASH), \
+             patch.object(src, "_find_mount_point", return_value="/run/media/deck/SC256"):
+            await src._scan_existing_devices()
+        assert len(src._pending) == 0
+        # Still shown as attached, so its toggle is discoverable.
+        assert src.drive_kinds_present()[DriveKind.FLASH] is True
 
     @pytest.mark.asyncio
     async def test_handles_proc_mounts_missing_gracefully(self):
@@ -819,17 +874,25 @@ class TestDriveKinds:
         from sources.storage_source import DriveKind
         assert self._classify({}) == DriveKind.USB
 
-    def test_no_category_is_on_by_default(self):
-        """NFC is the recommended trigger and the only one on out of the box.
-        Every category here is storage holding the user's own data — including
-        the floppy drive, which is attached on purpose but still not claimed
-        until asked for — and mounting one uninvited is a surprise and a delay."""
+    def test_only_memory_card_is_on_by_default(self):
+        """Every Steam Deck has a card slot built in, so it is on. The rest
+        hold the user's own data — including the floppy drive, which is
+        attached on purpose but still not claimed until asked for — and
+        mounting one uninvited is a surprise and a delay."""
         from sources.storage_source import StorageSource, DriveKind
         src = StorageSource({}, logger=MagicMock())
         assert src._drive_kind_enabled(DriveKind.FLOPPY) is False
         assert src._drive_kind_enabled(DriveKind.OPTICAL) is False
         assert src._drive_kind_enabled(DriveKind.USB) is False
-        assert src._drive_kind_enabled(DriveKind.FLASH) is False
+        assert src._drive_kind_enabled(DriveKind.FLASH) is True
+
+    def test_defaults_match_settings_defaults(self, tmp_path):
+        """The two copies of the default must agree, or an unset category
+        would mean one thing to the source and another to the panel."""
+        from sources.storage_source import DEFAULT_DRIVE_KINDS
+        from decky_links.settings import SettingsManager
+        shipped = SettingsManager(str(tmp_path / "s.json")).settings["sources"]["storage"]["drive_kinds"]
+        assert dict(DEFAULT_DRIVE_KINDS) == shipped
 
     @pytest.mark.asyncio
     async def test_disabled_category_is_never_mounted(self):
@@ -1428,8 +1491,12 @@ class TestMediaChangeEvents:
     """
 
     def _source(self, tmp_path):
-        from sources.storage_source import StorageSource
-        src = StorageSource(settings={}, logger=None)
+        from sources.storage_source import StorageSource, DEFAULT_DRIVE_KINDS
+        # Every category on: these tests are about udev change events, not
+        # the category switches, and a disk of a switched-off kind is ignored.
+        src = StorageSource(
+            settings={"drive_kinds": {k: True for k in DEFAULT_DRIVE_KINDS}}, logger=None,
+        )
         src._monitor = MagicMock()
         return src
 
@@ -1770,3 +1837,224 @@ class TestWriteUriRemountOwnership:
         written = json.loads((tmp_path / "decky-links.json").read_text())
         assert written["uri"] == "steam://rungameid/220"
         assert written["version"] == 1
+
+
+
+# ── _is_removable() against a fake sysfs ─────────────────────────────────────
+
+class TestIsRemovableSysfs:
+    """The Deck's SD slot is an MMC host: the card reports removable=0."""
+
+    def _sysfs(self, tmp_path, disk, removable, mmc_type=None):
+        disk_dir = tmp_path / "devices" / disk
+        part_dir = disk_dir / f"{disk}p1"
+        part_dir.mkdir(parents=True)
+        (part_dir / "partition").write_text("1")
+        (disk_dir / "removable").write_text(removable)
+        if mmc_type is not None:
+            (disk_dir / "device").mkdir()
+            (disk_dir / "device" / "type").write_text(mmc_type + "\n")
+        block = tmp_path / "class_block"
+        block.mkdir(exist_ok=True)
+        (block / disk).symlink_to(disk_dir)
+        (block / f"{disk}p1").symlink_to(part_dir)
+        return str(block)
+
+    def test_sd_card_behind_mmc_host_is_removable(self, tmp_path, monkeypatch):
+        import sources.storage_source as ss
+        monkeypatch.setattr(ss, "SYS_CLASS_BLOCK", self._sysfs(tmp_path, "mmcblk0", "0", "SD"))
+        assert _make_source()._is_removable("/dev/mmcblk0p1") is True
+
+    def test_soldered_emmc_is_not(self, tmp_path, monkeypatch):
+        import sources.storage_source as ss
+        monkeypatch.setattr(ss, "SYS_CLASS_BLOCK", self._sysfs(tmp_path, "mmcblk0", "0", "MMC"))
+        assert _make_source()._is_removable("/dev/mmcblk0p1") is False
+
+    def test_usb_stick_flagged_removable(self, tmp_path, monkeypatch):
+        import sources.storage_source as ss
+        monkeypatch.setattr(ss, "SYS_CLASS_BLOCK", self._sysfs(tmp_path, "sda", "1"))
+        assert _make_source()._is_removable("/dev/sdap1") is True
+
+    def test_fixed_disk_without_mmc_type(self, tmp_path, monkeypatch):
+        import sources.storage_source as ss
+        monkeypatch.setattr(ss, "SYS_CLASS_BLOCK", self._sysfs(tmp_path, "nvme0n1", "0"))
+        assert _make_source()._is_removable("/dev/nvme0n1p1") is False
+
+
+# ── Memory cards are mounted by SteamOS, never by us ─────────────────────────
+
+class TestSystemMountedCards:
+
+    def _src(self):
+        from sources.storage_source import DriveKind
+        src = _make_source()
+        src._drives["/dev/mmcblk0p1"] = DriveKind.FLASH
+        return src
+
+    @pytest.mark.asyncio
+    async def test_unmounted_card_is_waited_for_not_mounted(self):
+        src = self._src()
+        with patch.object(src, "_find_mount_point", return_value=None), \
+             patch.object(src, "_mount_device", new=AsyncMock()) as mount:
+            assert await src._handle_device_added("/dev/mmcblk0p1") is None
+        mount.assert_not_called()
+        assert "/dev/mmcblk0p1" in src._awaiting_system_mount
+        assert "/dev/mmcblk0p1" not in src._unmountable
+
+    @pytest.mark.asyncio
+    async def test_card_picked_up_once_steamos_mounts_it(self):
+        from sources.base import MediaEventKind
+        src = self._src()
+        with patch.object(src, "_find_mount_point", return_value=None):
+            await src._handle_device_added("/dev/mmcblk0p1")
+
+        src._last_system_mount_check = 0.0
+        with patch.object(src, "_find_mount_point", return_value="/run/media/deck/SC256"), \
+             patch.object(src, "_read_payload", return_value=None):
+            event = await src._check_system_mounts()
+        assert event.kind == MediaEventKind.LOAD
+        assert event.payload["mountpoint"] == "/run/media/deck/SC256"
+        assert not src._awaiting_system_mount
+
+    @pytest.mark.asyncio
+    async def test_card_never_mounted_reported_unreadable(self):
+        import sources.storage_source as ss
+        src = self._src()
+        with patch.object(src, "_find_mount_point", return_value=None):
+            await src._handle_device_added("/dev/mmcblk0p1")
+            src._awaiting_system_mount["/dev/mmcblk0p1"] -= ss.SYSTEM_MOUNT_WAIT_SECONDS + 1
+            src._last_system_mount_check = 0.0
+            event = await src._check_system_mounts()
+        assert event.payload["unreadable"] is True
+        assert not src._awaiting_system_mount
+
+    @pytest.mark.asyncio
+    async def test_removal_stops_the_wait(self):
+        src = self._src()
+        with patch.object(src, "_find_mount_point", return_value=None):
+            await src._handle_device_added("/dev/mmcblk0p1")
+        await src._handle_device_removed("/dev/mmcblk0p1")
+        assert not src._awaiting_system_mount
+
+    @pytest.mark.asyncio
+    async def test_usb_stick_is_still_mounted_by_us(self):
+        """Unchanged for every other drive type: the plugin still mounts them."""
+        from sources.storage_source import DriveKind
+        src = _make_source()
+        src._drives["/dev/sda1"] = DriveKind.USB
+        with patch.object(src, "_find_mount_point", return_value=None), \
+             patch.object(src, "_is_removable", return_value=True), \
+             patch.object(src, "_mount_device", new=AsyncMock(return_value=None)) as mount:
+            await src._handle_device_added("/dev/sda1")
+        mount.assert_called_once()
+
+
+# ── Desktop-style mounts ─────────────────────────────────────────────────────
+
+class TestUserMounts:
+    """Media are mounted as desktop mode would mount them."""
+
+    def _proc(self, rc=0, out=b"", err=b""):
+        r = MagicMock()
+        r.returncode, r.stdout, r.stderr = rc, out, err
+        return r
+
+    def _src(self, monkeypatch):
+        import sources.storage_source as ss
+        monkeypatch.setattr(ss, "USER_MOUNTS", True)
+        monkeypatch.setattr(ss, "_MOUNT_USER", "deck")
+        account = MagicMock(pw_uid=1000, pw_gid=1000)
+        monkeypatch.setattr(ss.pwd, "getpwnam", lambda n: account)
+        return _make_source()
+
+    @pytest.mark.asyncio
+    async def test_udisks_mount_is_used_and_is_not_ours(self, monkeypatch):
+        src = self._src(monkeypatch)
+        calls = []
+
+        async def run(argv, timeout=0):
+            calls.append(argv)
+            return self._proc(out=b"Mounted /dev/sda1 at /run/media/deck/SILVER\n")
+
+        monkeypatch.setattr(src, "_run", run)
+        path = await src._mount_for_user("/dev/sda1", "exfat")
+        assert path == "/run/media/deck/SILVER"
+        assert calls[0][:4] == ["runuser", "-u", "deck", "--"]
+        assert "udisksctl" in calls[0]
+        assert src._user_mounts["/dev/sda1"] == ("/run/media/deck/SILVER", True)
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_direct_mount_at_the_same_path(self, monkeypatch, tmp_path):
+        import sources.storage_source as ss
+        src = self._src(monkeypatch)
+        calls = []
+
+        async def run(argv, timeout=0):
+            calls.append(argv)
+            if argv[0] == "runuser":
+                return self._proc(rc=1, err=b"Not authorized")
+            if argv[0] == "blkid":
+                return self._proc(out=b"SILVER\n")
+            return self._proc()
+
+        monkeypatch.setattr(src, "_run", run)
+        monkeypatch.setattr(src, "_find_mount_point", lambda d: None)
+        real_join = os.path.join
+        monkeypatch.setattr(ss.os.path, "join",
+                            lambda *p: real_join(str(tmp_path), *p[1:]) if p[0] == "/run/media" else real_join(*p))
+        path = await src._mount_for_user("/dev/sda1", "exfat")
+        assert path == str(tmp_path / "deck" / "SILVER")
+        mount = next(c for c in calls if c[0] == "mount")
+        options = mount[mount.index("-o") + 1]
+        assert "rw" in options and "nosuid" in options and "nodev" in options
+        assert "noexec" not in options and "uid=1000" in options
+        assert src._user_mounts["/dev/sda1"] == (path, False)
+
+    @pytest.mark.asyncio
+    async def test_user_mount_is_not_recorded_as_ours(self, monkeypatch):
+        src = self._src(monkeypatch)
+
+        async def fake_mount(devnode):
+            src._user_mounts[devnode] = ("/run/media/deck/SILVER", True)
+            return "/run/media/deck/SILVER"
+
+        monkeypatch.setattr(src, "_mount_device", fake_mount)
+        monkeypatch.setattr(src, "_find_mount_point", lambda d: None)
+        monkeypatch.setattr(src, "_is_removable", lambda d: True)
+        monkeypatch.setattr(src, "_read_payload", lambda p: None)
+        src._drives["/dev/sda1"] = "usb"
+        event = await src._handle_device_added("/dev/sda1")
+        assert event.payload["mountpoint"] == "/run/media/deck/SILVER"
+        assert "/dev/sda1" not in src._our_mounts
+
+    @pytest.mark.asyncio
+    async def test_stop_leaves_user_mounts_alone(self, monkeypatch):
+        """A game may be running off the stick; reloading the plugin must not
+        pull it away."""
+        src = self._src(monkeypatch)
+        src._user_mounts["/dev/sda1"] = ("/run/media/deck/SILVER", True)
+        unmounted = []
+
+        async def unmount(path):
+            unmounted.append(path)
+
+        monkeypatch.setattr(src, "_unmount_device", unmount)
+        await src.stop()
+        assert unmounted == []
+
+    @pytest.mark.asyncio
+    async def test_removal_cleans_up_only_a_direct_mount(self, monkeypatch):
+        src = self._src(monkeypatch)
+        calls = []
+
+        async def run(argv, timeout=0):
+            calls.append(argv)
+            return self._proc()
+
+        monkeypatch.setattr(src, "_run", run)
+        src._user_mounts["/dev/sda1"] = ("/run/media/deck/SILVER", True)
+        await src._release_user_mount("/dev/sda1")
+        assert calls == []          # udisks tidies its own
+        src._user_mounts["/dev/sdb1"] = ("/run/media/deck/OTHER", False)
+        await src._release_user_mount("/dev/sdb1")
+        assert calls == [["umount", "-l", "/run/media/deck/OTHER"]]

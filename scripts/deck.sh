@@ -9,12 +9,14 @@
 #   ./scripts/deck.sh udev       Watch block-device udev events live
 #   ./scripts/deck.sh mount-test /dev/sdX   Try StorageSource's read-only mount
 #   ./scripts/deck.sh format /dev/sdX       ERASE a disk and format it as FAT
+#   ./scripts/deck.sh deploy     Copy this checkout onto the Deck and restart the plugin
 #   ./scripts/deck.sh stop       Stop plugin_loader and reclaim plugin file ownership
 #   ./scripts/deck.sh start      Start plugin_loader
 #   ./scripts/deck.sh restart    Restart plugin_loader (reloads the plugin)
 #   ./scripts/deck.sh shell      Interactive SSH session
 #
-# Config is read from .vscode/settings.json when present, else these defaults.
+# Config: DECK_IP / DECK_PORT / DECK_USER / DECK_DIR from the environment, then
+# .vscode/settings.json when present, else these defaults.
 # The sudo password is NOT one of those defaults: set DECK_PASSWORD, or put
 # `deckpass` in .vscode/settings.json (gitignored), or answer the prompt.
 # Tip: run `ssh-copy-id deck@steamdeck.local` once to stop the ssh prompts.
@@ -41,10 +43,10 @@ except Exception:
     fi
 }
 
-DECK_IP="$(read_setting deckip steamdeck.local)"
-DECK_PORT="$(read_setting deckport 22)"
-DECK_USER="$(read_setting deckuser deck)"
-DECK_DIR="$(read_setting deckdir /home/deck)"
+DECK_IP="${DECK_IP:-$(read_setting deckip steamdeck.local)}"
+DECK_PORT="${DECK_PORT:-$(read_setting deckport 22)}"
+DECK_USER="${DECK_USER:-$(read_setting deckuser deck)}"
+DECK_DIR="${DECK_DIR:-$(read_setting deckdir /home/deck)}"
 
 # The sudo password is never carried in a tracked file. In order of preference:
 # the DECK_PASSWORD environment variable, then `deckpass` in the gitignored
@@ -324,6 +326,47 @@ cmd_stop() {
         && echo "plugin_loader stopped"
 }
 
+# Local Python packages, which a release build vendors into py_modules/ (see
+# .vscode/build.sh — the plugin CLI zips only a fixed allowlist of top-level
+# paths). Deploy puts them in the same place, so a dev deploy and an installed
+# release have one layout. tests/test_packaging.py checks this list against
+# build.sh's, so the two cannot drift.
+DEPLOY_PACKAGES=(sources nfc_core cards decky_links assets)
+# Top-level files and folders a release carries.
+DEPLOY_FILES=(main.py plugin.json package.json LICENSE README.md dist)
+
+cmd_deploy() {
+    require_pass
+    local root="${SCRIPT_DIR}/.."
+    [[ -f "${root}/dist/index.js" ]] || { echo "No dist/ build — run npm run build first." >&2; exit 1; }
+
+    # Find the installed plugin by the name in its plugin.json, not by folder:
+    # a store install extracts to "Decky-Links", and a hardcoded lowercase path
+    # is how this script came to deploy into a folder the loader never read.
+    local name
+    name="$(python3 -c "import json;print(json.load(open('${root}/plugin.json'))['name'])")"
+    local plugin_dir
+    plugin_dir="$(remote "grep -l '\"name\": *\"${name}\"' ${DECK_DIR}/homebrew/plugins/*/plugin.json 2>/dev/null | head -1 | xargs -r dirname")"
+    plugin_dir="${plugin_dir:-${DECK_DIR}/homebrew/plugins/Decky-Links}"
+    echo "Deploying to ${DECK_USER}@${DECK_IP}:${plugin_dir}"
+
+    cmd_stop
+
+    local rsh="ssh -p ${DECK_PORT}"
+    local opts=(-rt --delete --exclude __pycache__ --exclude '*.pyc' --rsh "$rsh")
+    remote "mkdir -p '${plugin_dir}/py_modules'"
+    (cd "$root" && rsync "${opts[@]}" "${DEPLOY_FILES[@]}" "${DECK_USER}@${DECK_IP}:${plugin_dir}/")
+    for pkg in "${DEPLOY_PACKAGES[@]}"; do
+        (cd "$root" && rsync "${opts[@]}" "$pkg" "${DECK_USER}@${DECK_IP}:${plugin_dir}/py_modules/")
+    done
+    # Copies left in the plugin root by earlier hand deploys. main.py puts the
+    # plugin root ahead of py_modules on sys.path, so a stale one there would
+    # silently shadow everything just deployed.
+    remote "cd '${plugin_dir}' && rm -rf ${DEPLOY_PACKAGES[*]} nfc"
+
+    cmd_start
+}
+
 cmd_start() {
     require_pass
     remote "echo '$DECK_PASS' | sudo -S systemctl start plugin_loader" \
@@ -344,12 +387,13 @@ case "${1:-logs}" in
     udev)    cmd_udev ;;
     mount-test) cmd_mount_test "${2:-}" ;;
     format)  cmd_format "${2:-}" ;;
+    deploy)  cmd_deploy ;;
     stop)    cmd_stop ;;
     start)   cmd_start ;;
     restart) cmd_restart ;;
     shell)   exec "${SSH[@]}" ;;
     *)
-        sed -n '3,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '3,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

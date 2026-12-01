@@ -64,6 +64,19 @@ sys.modules.setdefault("adafruit_pn532.uart",  _mock_pn532_uart)
 # -----------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
+def private_mounts_by_default(monkeypatch):
+    """Storage tests exercise the private read-only mount unless they ask.
+
+    The desktop-style mount (runuser + udisksctl, or a mount under /run/media)
+    is tested on its own, in TestUserMounts; everywhere else a mocked
+    subprocess.run would otherwise be read as udisks succeeding.
+    """
+    import sources.storage_source as ss
+    monkeypatch.setattr(ss, "USER_MOUNTS", False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def reset_decky_mocks():
     """Reset call tracking on the shared decky mock between tests."""
     _mock_decky.emit.reset_mock()
@@ -164,6 +177,14 @@ def plugin(tmp_path):
     mock_settings.set_restricted = _set_restricted
     mock_settings.save = lambda: True
     mock_settings.get_source_settings = lambda source_type: _settings["sources"][source_type]
+    # Removable-volume drive types (issue #10), kept in memory like the rest.
+    _volume_kinds = {}
+    mock_settings.get_volume_kinds = lambda: dict(_volume_kinds)
+    def _set_volume_kinds(kinds):
+        _volume_kinds.clear()
+        _volume_kinds.update(kinds)
+        return True
+    mock_settings.set_volume_kinds = _set_volume_kinds
     mock_settings.settings = _settings
     p.settings = mock_settings
 

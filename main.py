@@ -21,8 +21,11 @@ import traceback
 import subprocess
 import re
 import secrets
+import base64
+import zipfile
+import pwd
 from urllib.parse import urlparse
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 from sources import (
     SourceType,
@@ -45,6 +48,10 @@ from decky_links import nfc_rpcs
 from decky_links import restricted_key
 from decky_links import themes as theme_files
 from decky_links import state
+from decky_links import media_paths
+from decky_links import launchers
+from decky_links import dosbox_pure
+from decky_links import game_meta
 
 # The sounds the plugin may ask for, by logical name. The frontend resolves
 # each to a file it serves out of dist/ and plays — see src/lib/sounds.ts, and
@@ -124,6 +131,40 @@ class Plugin:
         # See decky_links.media_registry for the invariants.
         self._registry = MediaRegistry()
         self._last_statuses = None
+        # Removable volumes last announced to the frontend. None so the first
+        # tick always speaks.
+        self._last_volumes = None
+        # Which volumes are in scope, as last announced. Scope changes without
+        # any volume coming or going — switching a drive type on or off — and
+        # the frontend has to hear about that too.
+        self._last_in_scope = None
+        # mount point → (device, drive type) for volumes mounted now, so udev
+        # is asked once per insertion rather than on every tick.
+        self._volume_devices = {}
+        # mount point → the name a person knows it by. See media_paths.display_label.
+        self._volume_labels = {}
+        # mount point → how many library shortcuts name it, from the most
+        # recent availability check. Lets a card with games on it and no
+        # payload be shown as a library card rather than as blank media.
+        self._library_volumes = {}
+        # source_id → mount point of the storage card it holds, so a card read
+        # before the first availability check can be recognised afterwards.
+        self._media_mountpoints = {}
+        # source_id → the games a storage medium declares (its manifest) and
+        # the games found on it by scanning, from its LOAD. See
+        # _evaluate_media_games.
+        self._media_games = {}
+        # Everything the library's shortcuts say, joined: a game is already in
+        # the library when its full path appears in it. Empty until the first
+        # availability check, and nothing is added before then — at boot that
+        # check is what stops every declared game being added twice.
+        self._shortcut_text = None
+        # Launch templates learned from those shortcuts, by system.
+        self._learned_launchers = {}
+        # Full paths of games added this session, so a game whose shortcut has
+        # not reached the next availability check yet is not added again.
+        self._added_game_paths = set()
+        self._art_paths = set()
         # A dropped event is invisible by nature: the tap simply does nothing,
         # which is indistinguishable from the reader never seeing it.
         self._dropped_events = 0
@@ -269,6 +310,7 @@ class Plugin:
                     )
                 except asyncio.TimeoutError:
                     await self._publish_statuses()
+                    await self._publish_volumes()
                     continue
 
                 if isinstance(event, SourceEvent):
@@ -302,6 +344,93 @@ class Plugin:
         part is which.
         """
         await decky.emit("plugin_health", self._health())
+
+    def _kind_in_scope(self, kind: Optional[str]) -> bool:
+        """Whether the plugin acts on volumes of this drive type.
+
+        The trigger toggles decide what Decky Links acts on, and the library
+        follows them: a volume of a type switched off is left exactly as
+        SteamOS has it.
+        """
+        if not kind or not self.settings:
+            return False
+        storage = self.settings.get_source_settings("storage")
+        if not storage.get("enabled", True):
+            return False
+        kinds = storage.get("drive_kinds") or {}
+        return bool(kinds.get(kind, False))
+
+    def _refresh_volume_kinds(self):
+        """Record the drive type of every removable volume mounted now.
+
+        Returns the mounted volumes and the full remembered map. The map is
+        kept on disk: scope is decided by drive type, and once a card is
+        removed there is no device left to ask what it was.
+        """
+        mounted = media_paths.mounted_devices()
+        storage = self.storage_source
+        for volume, device in mounted.items():
+            cached = self._volume_devices.get(volume)
+            if cached and cached[0] == device:
+                continue
+            kind = storage.volume_kind(device) if storage else None
+            self._volume_devices[volume] = (device, kind)
+            self._volume_labels[volume] = self._read_display_label(device)
+        for volume in list(self._volume_devices):
+            if volume not in mounted:
+                del self._volume_devices[volume]
+                self._volume_labels.pop(volume, None)
+
+        known = self.settings.get_volume_kinds()
+        updated = dict(known)
+        for volume, (_device, kind) in self._volume_devices.items():
+            if kind:
+                updated[volume] = kind
+        if updated != known:
+            self.settings.set_volume_kinds(updated)
+        return sorted(mounted), updated
+
+    @staticmethod
+    def _read_display_label(device: str) -> Optional[str]:
+        """The volume's name as its owner knows it, or None. Once per insert."""
+        try:
+            result = subprocess.run(
+                ["blkid", "-o", "export", device], capture_output=True, timeout=5,
+            )
+            return media_paths.display_label(result.stdout.decode(errors="replace"))
+        except Exception:
+            return None
+
+    def _volumes_in_scope(self, kinds) -> List[str]:
+        return sorted(v for v, k in kinds.items() if self._kind_in_scope(k))
+
+    async def _publish_volumes(self):
+        """Tell the frontend which removable volumes are mounted and in scope, on change.
+
+        Read from the mount table on the status tick rather than from the
+        storage source's udev events. Those concern media carrying a
+        decky-links.json, and an SD card holding an EmuDeck install carries
+        none — it is mounted by SteamOS, not by us, and the only thing that
+        changes when it goes in is the mount table.
+        """
+        volumes, kinds = await asyncio.to_thread(self._refresh_volume_kinds)
+        in_scope = self._volumes_in_scope(kinds)
+        if volumes == self._last_volumes and in_scope == self._last_in_scope:
+            return
+        previous = self._last_volumes
+        self._last_volumes = volumes
+        self._last_in_scope = in_scope
+        await decky.emit("media_volumes", {
+            "volumes": volumes,
+            "in_scope": in_scope,
+            # What to call each one in a toast. The path's last part is the
+            # fallback, and is what a volume with no label at all is called.
+            "labels": {v: self._volume_labels.get(v) for v in volumes if self._volume_labels.get(v)},
+            # Empty on the first announcement: volumes already mounted when the
+            # plugin started were not just inserted, and must not toast.
+            "added": [] if previous is None else [v for v in volumes if v not in previous],
+            "removed": [] if previous is None else [v for v in previous if v not in volumes],
+        })
 
     def _health(self):
         return {
@@ -400,7 +529,20 @@ class Plugin:
             # Hardware that has gone away cannot still be holding media, so its
             # registry entry goes — otherwise the medium lingers as active
             # forever.
-            had_media = self._registry.remove(event.source_id)
+            # Every slot the source held — the storage source reports a card
+            # and a stick under separate ids, and both go with it.
+            source = next(
+                (s for s in self._all_sources() if s.source_id == event.source_id), None
+            )
+            slots = [
+                slot for slot in self._registry.slots()
+                if (self._source_owns(source, slot) if source else slot == event.source_id)
+            ]
+            had_media = False
+            for slot in slots:
+                had_media = self._registry.remove(slot) or had_media
+                self._media_mountpoints.pop(slot, None)
+                self._media_games.pop(slot, None)
 
             # The launch attribution, however, stays. A DISCONNECTED event does
             # not distinguish a reader the user unplugged from one that dropped
@@ -439,10 +581,11 @@ class Plugin:
             # way ejecting the disk would; otherwise it keeps showing media that
             # is no longer attached to anything.
             if had_media:
-                await decky.emit("media_removed", {
-                    "source_type": event.source_type.value,
-                    "source_id": event.source_id,
-                })
+                for slot in slots or [event.source_id]:
+                    await decky.emit("media_removed", {
+                        "source_type": event.source_type.value,
+                        "source_id": slot,
+                    })
 
             self._set_state(state.after_source_disconnected(
                 self.state,
@@ -522,6 +665,28 @@ class Plugin:
             if previous and previous["media_id"] == uid_hex
             else None
         )
+        # A card holding library games and no payload — an SD card with an
+        # EmuDeck install — is not blank media. It is what Decky Links acts on
+        # for the library (issue #10), and reporting it as blank played an
+        # error sound and offered to pair it on every insert.
+        if event.source_type == SourceType.STORAGE:
+            self._media_mountpoints[event.source_id] = event.payload.get("mountpoint")
+            self._media_games[event.source_id] = {
+                "manifest": list(event.payload.get("games") or []),
+                "found": list(event.payload.get("found_games") or []),
+            }
+        library_games = (
+            self._library_volumes.get(event.payload.get("mountpoint") or "", 0)
+            if not uri and key_token is None and event.source_type == SourceType.STORAGE
+            else 0
+        )
+        # Games on the medium count too, before any of them is in the library:
+        # a stick of ROMs is a games medium the moment it is read, not blank.
+        games_here = self._media_games.get(event.source_id) or {}
+        has_games_on_medium = bool(
+            not uri and key_token is None
+            and (games_here.get("manifest") or games_here.get("found"))
+        )
         self._registry.put(event.source_id, {
             "source_id":   event.source_id,
             "source_type": event.source_type.value,
@@ -537,6 +702,7 @@ class Plugin:
             # from, and without this a dropped event would leave the row
             # showing "Unformatted disk" with no way to act on it.
             "formattable": bool(event.payload.get("formattable")),
+            "library_games": library_games or None,
         })
 
         # current_tag_* remain the NFC-specific view, kept for the existing RPC
@@ -599,6 +765,24 @@ class Plugin:
         # Emit tag metadata if available
         if event.source_type == SourceType.NFC and self.current_tag_meta:
             await decky.emit("tag_metadata", self.current_tag_meta)
+
+        if library_games or has_games_on_medium:
+            decky.logger.info(f"Library media {uid_hex}: {library_games} games")
+            await decky.emit("uri_detected", {
+                "uri": None,
+                "uid": uid_hex,
+                "source_id": event.source_id,
+                "source_type": event.source_type.value,
+                "library": True,
+                "games": library_games,
+            })
+            # What is new on it, and adding what it declares, waits on the
+            # library being known — done now if it already is.
+            await self._evaluate_media_games()
+            self._set_state(state.after_unusable_media(
+                self.state, game_running=bool(self.running_game_id)
+            ))
+            return
 
         # No URI — play error sound and emit null so frontend clears any stale URI
         if not uri:
@@ -692,6 +876,8 @@ class Plugin:
         is_nfc = event.source_type == SourceType.NFC
 
         self._registry.remove(event.source_id)
+        self._media_mountpoints.pop(event.source_id, None)
+        self._media_games.pop(event.source_id, None)
 
         # Only the medium that launched the running game may quit it. Without
         # this, ejecting a floppy or moving a QR code out of frame would quit a
@@ -1091,6 +1277,21 @@ class Plugin:
 
     # ── Pairing Handler ────────────────────────────────────────────────
 
+    @staticmethod
+    def _source_owns(source, slot_id: str) -> bool:
+        """Whether media under ``slot_id`` belong to ``source``.
+
+        The exact id first. ``owns()`` only for sources that report media under
+        ids of their own (storage, one per drive type), and compared with
+        ``is True`` so that anything other than a real yes claims nothing.
+        """
+        if source.source_id == slot_id:
+            return True
+        try:
+            return source.owns(slot_id) is True
+        except Exception:
+            return False
+
     def _pairable_source(self, source_id: Optional[str]):
         """Return the registered source with this id, if it can be written to.
 
@@ -1100,7 +1301,7 @@ class Plugin:
         if not source_id:
             return None
         for source in self._all_sources():
-            if source.source_id == source_id and source.can_write():
+            if self._source_owns(source, source_id) and source.can_write():
                 return source
         return None
 
@@ -1749,6 +1950,246 @@ class Plugin:
         overwrote — a tag and a disk could not both be present.
         """
         return self._registry.all()
+
+    # --- Removable media in the library (issue #10) ---
+    #
+    # None of these refuse while locked. Hiding a shortcut is presentation —
+    # anyone can unhide it from Steam's Hidden collection — and the launch rule,
+    # not the library, is what restricted mode enforces. A card inserted while
+    # locked should still bring its games back.
+
+    async def get_media_volumes(self):
+        """Removable volumes mounted right now."""
+        return await asyncio.to_thread(media_paths.mounted_volumes)
+
+    async def get_media_availability(self, shortcuts):
+        """For each shortcut that needs removable media, whether it is attached.
+
+        ``shortcuts`` is ``[{appid, exe, dir, opts}]`` as the frontend read them
+        from Steam. Shortcuts needing no removable volume are omitted from the
+        reply. Bounded, because this stats paths as root on the frontend's say.
+        """
+        if not isinstance(shortcuts, list) or len(shortcuts) > settings_schema.MAX_HIDDEN_APPS:
+            return {}
+        clean = []
+        for sc in shortcuts:
+            if not isinstance(sc, dict):
+                continue
+            appid = sc.get("appid")
+            if not isinstance(appid, int) or isinstance(appid, bool):
+                continue
+            fields = {k: sc.get(k) if isinstance(sc.get(k), str) else "" for k in ("exe", "dir", "opts")}
+            if any(len(v) > 8192 for v in fields.values()):
+                continue
+            clean.append({"appid": appid, **fields})
+        kinds = self.settings.get_volume_kinds()
+        result = await asyncio.to_thread(
+            media_paths.availability,
+            clean,
+            in_scope=lambda v: self._kind_in_scope(kinds.get(v)),
+        )
+        counts: Dict[str, int] = {}
+        for info in result.values():
+            for volume in info["volumes"]:
+                counts[volume] = counts.get(volume, 0) + 1
+        self._library_volumes = counts
+        # What the library already holds, and how this Deck launches each
+        # system — both read off the shortcuts the frontend just sent.
+        self._shortcut_text = "\n".join(
+            f"{sc['exe']}\n{sc['opts']}" for sc in clean
+        )
+        self._learned_launchers = launchers.learn(clean)
+        await self._evaluate_media_games()
+        return result
+
+    def _in_library(self, full_path: str) -> bool:
+        return full_path in self._added_game_paths or (
+            self._shortcut_text is not None and full_path in self._shortcut_text
+        )
+
+    def _launcher_dir(self) -> Optional[str]:
+        home = getattr(decky, "DECKY_USER_HOME", None) or "/home/deck"
+        return launchers.emudeck_launchers(self._last_volumes or [], home)
+
+    def _shortcuts_for(self, mountpoint: str, games) -> List[Dict[str, str]]:
+        """Concrete shortcuts for games not yet in the library, where this Deck
+        can launch them. A game whose system has no launcher here is left out —
+        a shortcut that does not launch is worse than none."""
+        launcher_dir = self._launcher_dir()
+        out = []
+        for game in games:
+            full = os.path.join(mountpoint, game["path"])
+            if self._in_library(full):
+                continue
+            template = launchers.resolve(game["system"], self._learned_launchers, launcher_dir)
+            if template is None:
+                continue
+            art = {k: os.path.join(mountpoint, game[k]) if game.get(k) else "" for k in ("image", "icon")}
+            out.append({
+                "title": game["title"], "system": game["system"], "path": full,
+                **art, "start": game.get("start", ""),
+                **launchers.fill(template, full),
+            })
+        return out
+
+    async def _request_shortcuts(self, source_id: str, shortcuts) -> None:
+        """Ask the frontend to create these shortcuts. Only it can reach Steam."""
+        if not shortcuts:
+            return
+        home = getattr(decky, "DECKY_USER_HOME", None) or "/home/deck"
+        for sc in shortcuts:
+            self._added_game_paths.add(sc["path"])
+            for key in ("image", "icon"):
+                if sc.get(key):
+                    self._art_paths.add(sc[key])
+            # DOSBox Pure straight into the game rather than its menu.
+            if sc.get("start") and dosbox_pure.uses_dosbox_pure(f"{sc['exe']} {sc['opts']}"):
+                uid, gid = self._user_ids()
+                if await asyncio.to_thread(dosbox_pure.set_autoboot, sc["path"], sc["start"], home, uid, gid):
+                    decky.logger.info(f"DOSBox Pure will start {sc['start']} for {sc['title']}")
+        mountpoint = self._media_mountpoints.get(source_id) or ""
+        label = self._volume_labels.get(mountpoint) or os.path.basename(mountpoint)
+        decky.logger.info(f"Adding {len(shortcuts)} games from {label}")
+        await decky.emit("add_shortcuts", {
+            "source_id": source_id,
+            "label": label,
+            "games": [
+                {k: sc.get(k, "") for k in ("title", "system", "exe", "dir", "opts", "image", "icon")}
+                for sc in shortcuts
+            ],
+        })
+
+    @staticmethod
+    def _user_ids() -> Tuple[int, int]:
+        """The session user's uid and gid, for files written on their behalf."""
+        try:
+            account = pwd.getpwnam(os.environ.get("DECKY_USER") or "deck")
+            return account.pw_uid, account.pw_gid
+        except KeyError:
+            return -1, -1
+
+    async def get_game_art(self, path: str):
+        """The artwork for a game being added, as {data: base64, mime}, or None.
+
+        Only images the plugin itself named in an add_shortcuts event — this
+        reads files as root on the frontend's say, so it reads nothing else.
+        """
+        if not isinstance(path, str) or path not in self._art_paths:
+            return None
+
+        def read():
+            # "…/bn10b.zip#BATT.GIF": a picture inside the game's zip.
+            archive, _, member = path.rpartition("#")
+            if member and archive.lower().endswith((".zip", ".dosz")) and os.path.isfile(archive):
+                with zipfile.ZipFile(archive) as z:
+                    info = z.getinfo(member)
+                    if info.file_size > game_meta.MAX_IMAGE_BYTES:
+                        return None
+                    return z.read(info)
+            if os.path.getsize(path) > game_meta.MAX_IMAGE_BYTES:
+                return None
+            with open(path, "rb") as f:
+                return f.read()
+
+        try:
+            data = await asyncio.to_thread(read)
+        except (OSError, KeyError, zipfile.BadZipFile):
+            return None
+        if not data:
+            return None
+        mime = {
+            ".png": "image/png", ".gif": "image/gif", ".bmp": "image/bmp", ".ico": "image/x-icon",
+        }.get(os.path.splitext(path)[1].lower(), "image/jpeg")
+        return {"data": base64.b64encode(data).decode("ascii"), "mime": mime}
+
+    async def _evaluate_media_games(self):
+        """Bring each storage medium's games up to date with the library.
+
+        Run after every availability check, and when a medium is read. For each
+        medium: how many of its games the library holds; the games it declares
+        that are not there yet, which are added; and the games found on it by
+        scanning that are not there yet, which are offered (issue #10).
+
+        Covers a card read before the library was known — at boot, the
+        storage source reads it before the frontend's first check — which
+        nothing would otherwise revisit until it was reinserted.
+        """
+        for medium in self._registry.all():
+            if medium.get("source_type") != SourceType.STORAGE.value or medium.get("key"):
+                continue
+            slot = medium["source_id"]
+            mountpoint = self._media_mountpoints.get(slot)
+            if not mountpoint:
+                continue
+            library_games = self._library_volumes.get(mountpoint, 0)
+            new_games = medium.get("new_games") or 0
+            if self._shortcut_text is not None:
+                games = self._media_games.get(slot) or {"manifest": [], "found": []}
+                await self._request_shortcuts(slot, self._shortcuts_for(mountpoint, games["manifest"]))
+                new_games = len(self._shortcuts_for(mountpoint, games["found"]))
+            if medium.get("uri"):
+                continue
+            if (
+                library_games == (medium.get("library_games") or 0)
+                and new_games == (medium.get("new_games") or 0)
+            ):
+                continue
+            self._registry.put(slot, {
+                **medium, "library_games": library_games or None, "new_games": new_games or None,
+            })
+            decky.logger.info(
+                f"Library media {medium['media_id']}: {library_games} games, {new_games} new"
+            )
+            await decky.emit("uri_detected", {
+                "uri": None,
+                "uid": medium["media_id"],
+                "source_id": slot,
+                "source_type": medium["source_type"],
+                "library": True,
+                "games": library_games,
+                "new_games": new_games,
+            })
+
+    async def add_media_games(self, source_id: str):
+        """Add the games found on a medium, and list them in its manifest.
+
+        The user's answer to "N new games" (issue #10). The manifest is written
+        first, so the medium describes itself from now on: in another Deck its
+        games are added without being scanned or asked. A medium that cannot be
+        written — optical, write-protected — still gets its games added here.
+        Refused while locked: it writes to the medium.
+        """
+        if self._refuse_when_locked("add_media_games"):
+            return 0
+        medium = self._registry.get(source_id) if isinstance(source_id, str) else None
+        games = self._media_games.get(source_id) if medium else None
+        mountpoint = self._media_mountpoints.get(source_id)
+        if not medium or not games or not mountpoint:
+            return 0
+        found = games["found"]
+        shortcuts = self._shortcuts_for(mountpoint, found)
+        if not shortcuts:
+            return 0
+
+        source = self._pairable_source(source_id)
+        if source is not None and hasattr(source, "write_games"):
+            ok, error = await source.write_games(medium["media_id"], found)
+            if ok:
+                games["manifest"], games["found"] = found, []
+            else:
+                decky.logger.warning(f"Could not list games on {medium['media_id']}: {error}")
+
+        await self._request_shortcuts(source_id, shortcuts)
+        await self._evaluate_media_games()
+        return len(shortcuts)
+
+    async def get_hidden_by_plugin(self):
+        """App ids the plugin hid and has not yet unhidden."""
+        return self.settings.get_hidden_by_plugin()
+
+    async def set_hidden_by_plugin(self, appids):
+        """Replace that list. False when the value was refused or not written."""
+        return self.settings.set_hidden_by_plugin(appids)
 
     async def get_launch_origin(self):
         """Return the medium credited with launching the running game, if any."""

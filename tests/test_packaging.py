@@ -93,3 +93,39 @@ def test_local_packages_are_importable_as_packages():
             assert os.path.exists(os.path.join(path, "__init__.py")), (
                 f"{name}/ is vendored but has no __init__.py"
             )
+
+
+DECK_SH = os.path.join(ROOT, "scripts", "deck.sh")
+
+
+def _deployed_by_deck_sh():
+    """Names `deck.sh deploy` copies into the Deck's py_modules/."""
+    with open(DECK_SH) as f:
+        match = re.search(r"^DEPLOY_PACKAGES=\(([^)]*)\)", f.read(), re.MULTILINE)
+    assert match, "DEPLOY_PACKAGES not found in scripts/deck.sh"
+    return set(match.group(1).split())
+
+
+def test_dev_deploy_matches_release_layout():
+    """A dev deploy must vendor exactly what a release does.
+
+    Anything build.sh vendors but deploy does not would be missing from a dev
+    deploy, and work only in releases — or the reverse, which is worse, since
+    that is the build people actually test on.
+    """
+    assert _deployed_by_deck_sh() == _vendored_by_build_sh()
+
+
+def test_no_modules_missing_from_deckys_python():
+    """Decky runs plugins in its own bundled Python, which leaves parts of the
+    standard library out. An import of one fails the plugin at load, with no
+    UI at all — xml.etree did, in game_meta.py (2026-11-30)."""
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parent.parent
+    missing = re.compile(r"^\s*(import|from)\s+(xml\.etree|xml\.dom|tkinter|sqlite3|curses)\b", re.M)
+    files = [root / "main.py"] + [
+        p for pkg in ("sources", "nfc_core", "cards", "decky_links") for p in (root / pkg).rglob("*.py")
+    ]
+    offenders = [str(p.relative_to(root)) for p in files if missing.search(p.read_text())]
+    assert offenders == []
